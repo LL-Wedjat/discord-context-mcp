@@ -266,11 +266,6 @@ impl eframe::App for SettingsApp {
             self.status_text = guard.clone();
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        }
-
         // Update validating state from shared AtomicBool
         self.is_saving = self.state.validating.load(Ordering::SeqCst);
 
@@ -576,7 +571,7 @@ impl eframe::App for SettingsApp {
             // Bottom action buttons: Hide, Reconnect, Export Logs, and Quit
             ui.horizontal(|ui| {
                 if ui.button("Hide Window").clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
 
                 let reconnect_enabled = !self.status_text.contains("Reconnecting");
@@ -658,24 +653,34 @@ impl eframe::App for SettingsApp {
 }
 
 pub fn run_ui(state: AppState) -> eframe::Result<()> {
-    let token_present = state.token_present.try_lock().map(|g| *g).unwrap_or(false);
     let app_title = format!("Discord Context MCP v{}", env!("CARGO_PKG_VERSION"));
 
     let native_options = eframe::NativeOptions {
+        run_and_return: true,
         viewport: egui::ViewportBuilder::default()
             .with_title(app_title.clone())
             .with_inner_size([460.0, 320.0])
             .with_min_inner_size([400.0, 280.0])
-            .with_visible(!token_present)
+            .with_visible(true)
             .with_resizable(true),
         ..Default::default()
     };
 
+    struct CleanupGuard<'a>(&'a AppState);
+    impl<'a> Drop for CleanupGuard<'a> {
+        fn drop(&mut self) {
+            self.0.set_window_hwnd(0);
+            *self.0.repaint_signal.blocking_lock() = None;
+        }
+    }
+    let _cleanup = CleanupGuard(&state);
+
+    let state_for_box = state.clone();
     eframe::run_native(
         &app_title,
         native_options,
-        Box::new(|cc| {
-            *state.repaint_signal.blocking_lock() = Some(cc.egui_ctx.clone());
+        Box::new(move |cc| {
+            *state_for_box.repaint_signal.blocking_lock() = Some(cc.egui_ctx.clone());
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
             // Capture the native window handle so the tray can unhide the
@@ -684,7 +689,7 @@ pub fn run_ui(state: AppState) -> eframe::Result<()> {
             match raw_window_handle::HasWindowHandle::window_handle(cc) {
                 Ok(handle) => {
                     if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
-                        state.set_window_hwnd(win32.hwnd.get());
+                        state_for_box.set_window_hwnd(win32.hwnd.get());
                     }
                 }
                 Err(e) => {
@@ -692,7 +697,7 @@ pub fn run_ui(state: AppState) -> eframe::Result<()> {
                 }
             }
 
-            Ok(Box::new(SettingsApp::new(state)))
+            Ok(Box::new(SettingsApp::new(state_for_box)))
         }),
     )
 }

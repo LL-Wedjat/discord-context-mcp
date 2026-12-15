@@ -11,7 +11,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-use discord_context_mcp::app_state::{AppState, TrayAction};
+use discord_context_mcp::app_state::{drain_ui_open_commands, AppState, TrayAction, UiCommand};
 use discord_context_mcp::config::load_config;
 use discord_context_mcp::db::open_db;
 use discord_context_mcp::discord::DiscordClient;
@@ -90,6 +90,9 @@ fn main() -> Result<()> {
     // MPSC channel for tray actions
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayAction>();
     state.action_tx = Some(tray_tx.clone());
+
+    // MPSC channel for UI lifecycle
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiCommand>();
 
     // Start background services in tokio runtime if token is present
     let initial_client: Option<Arc<DiscordClient>> = if let Some(ref token) = token_opt {
@@ -172,24 +175,21 @@ fn main() -> Result<()> {
     // Spawn Tray Action Handler in tokio
     let state_tray_handler = state.clone();
     let db_for_reconnect = Arc::clone(&db);
+    let ui_tx_tray = ui_tx.clone();
     tokio_handle.spawn(async move {
         while let Some(action) = tray_rx.recv().await {
             match action {
                 TrayAction::OpenSettings => {
                     info!("Tray: OpenSettings requested");
 
-                    // A hidden Win32 window never receives WM_PAINT, so
-                    // request_repaint() alone cannot flush viewport commands.
-                    // Show the native window first, without holding any lock.
-                    if !state_tray_handler.show_native_window() {
-                        warn!("Native window handle unavailable; falling back to egui viewport commands");
-                    }
-
-                    let ctx_opt = state_tray_handler.repaint_signal.lock().await.clone();
-                    if let Some(ctx) = ctx_opt {
-                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-                        ctx.request_repaint();
+                    if state_tray_handler.show_native_window() {
+                        let ctx_opt = state_tray_handler.repaint_signal.lock().await.clone();
+                        if let Some(ctx) = ctx_opt {
+                            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+                            ctx.request_repaint();
+                        }
+                    } else if let Err(e) = ui_tx_tray.send(UiCommand::Open) {
+                        error!("Failed to send UiCommand::Open to main thread: {}", e);
                     }
                 }
                 TrayAction::Reconnect => {
@@ -275,6 +275,9 @@ fn main() -> Result<()> {
                 TrayAction::Quit => {
                     info!("Tray: Quit requested");
                     state_tray_handler.trigger_shutdown();
+                    if let Err(e) = ui_tx_tray.send(UiCommand::Quit) {
+                        warn!("Failed to send UiCommand::Quit to main thread: {}", e);
+                    }
                     break;
                 }
             }
@@ -291,17 +294,39 @@ fn main() -> Result<()> {
 
     // Spawn graceful shutdown listener (Ctrl+C)
     let state_ctrlc = state.clone();
+    let ui_tx_ctrlc = ui_tx.clone();
     tokio_handle.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             info!("Ctrl+C received, shutting down");
             state_ctrlc.trigger_shutdown();
+            let _ = ui_tx_ctrlc.send(UiCommand::Quit);
         }
     });
 
-    // Run eframe on the main thread
-    let ui_result = run_ui(state.clone());
-    if let Err(e) = ui_result {
-        error!("UI runner error: {}", e);
+    // If no token is configured on startup, open settings UI automatically for setup.
+    // If a token is already present, remain in tray at 0% CPU.
+    if !token_present {
+        let _ = ui_tx.send(UiCommand::Open);
+    }
+    std::mem::drop(ui_tx);
+
+    while !state.is_shutdown() {
+        match ui_rx.blocking_recv() {
+            Some(UiCommand::Open) => {
+                if !state.is_shutdown() {
+                    if let Err(e) = run_ui(state.clone()) {
+                        error!("UI runner error: {}", e);
+                    }
+                    if state.is_shutdown() {
+                        break;
+                    }
+                    if let Some(UiCommand::Quit) = drain_ui_open_commands(&mut ui_rx) {
+                        break;
+                    }
+                }
+            }
+            Some(UiCommand::Quit) | None => break,
+        }
     }
 
     // Graceful shutdown after window / app close

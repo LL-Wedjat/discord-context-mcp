@@ -100,8 +100,8 @@ Closing the settings window hides it to the tray; the MCP server keeps running.
 |---|---|---|
 | `list_servers` | `query?` | List Discord servers (guilds) you belong to with server ID and name |
 | `list_channels` | `server`, `query?` | List channels in a server by server name or server ID |
-| `list_dm_people` | `query?` | List DM contacts and recent direct message channels |
-| `read_dm_with` | `person`, `lastN?`, `before?`, `after?`, `cacheOnly?`, `compact?` | Read recent messages in a DM with a user (`before`/`after` snowflakes for pagination, `cacheOnly` for offline cache reads; compact local-12hr burst format is the default) |
+| `list_dm_people` | `query?`, `cacheOnly?` | List DM contacts and Group DMs, sorted by recency (`cacheOnly` reads strictly from local cache; groups include `type: group_dm`, `name`, `members`, `channelId`, and `lastMessageId`) |
+| `read_dm_with` | `person`, `lastN?`, `before?`, `after?`, `cacheOnly?`, `compact?` | Read recent messages in a DM with a user or Group DM (`person` may be a user, channel ID, group name, or members; `before`/`after` snowflakes for pagination, `cacheOnly` for offline cache reads; compact local-12hr burst format is the default) |
 | `read_channel` | `server`, `channel`, `lastN?`, `before?`, `after?`, `cacheOnly?`, `compact?` | Read recent messages from a channel in a server (same pagination/cache/format options as `read_dm_with`) |
 | `search_messages` | `text`, `server?`, `channel?`, `person?`, `limit?` | Full-text search across messages with optional server, channel, or person/DM filter |
 | `cache_stats` | — | Return cached database counts (users, guilds, channels, messages) |
@@ -115,7 +115,7 @@ Closing the settings window hides it to the tray; the MCP server keeps running.
 
 | Tool | Args | What it does |
 |---|---|---|
-| `send_dm` | `person`, `content`, `replyTo?`, `mentionReplyAuthor?` | Send a direct message to an existing DM contact (up to 2000 characters) |
+| `send_dm` | `person`, `content`, `replyTo?`, `mentionReplyAuthor?` | Send a direct message to an existing 1:1 DM contact; Group DM targets are rejected (up to 2000 characters) |
 | `send_channel_message` | `server`, `channel`, `content`, `replyTo?`, `mentionReplyAuthor?` | Send a message to a text channel in a server (up to 2000 characters) |
 | `edit_message` | `channelId`, `messageId`, `content` | Edit a message previously sent by the current user (up to 2000 characters) |
 | `delete_message` | `channelId`, `messageId` | Delete a message previously sent by the current user |

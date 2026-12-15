@@ -1,8 +1,8 @@
 use discord_context_mcp::db::Db;
 use discord_context_mcp::discord::{
     base64_encode, build_rest_headers, compute_bucket_wait_ms, encode_path_segment,
-    make_super_properties, normalize_route_key, parse_search_response, rate_limit_delay_ms,
-    Bucket, DiscordClient, SyncReport, WriteApiError, USER_AGENT,
+    make_super_properties, normalize_route_key, parse_dm_channel_value, parse_search_response,
+    rate_limit_delay_ms, Bucket, DiscordClient, SyncReport, WriteApiError, USER_AGENT,
 };
 use std::sync::Arc;
 
@@ -1042,6 +1042,161 @@ async fn test_fetch_message_around() {
     assert!(db.get_message_by_id("455").unwrap().is_some());
     assert!(db.get_message_by_id("456").unwrap().is_some());
     assert!(db.get_message_by_id("457").unwrap().is_some());
+
+    server.abort();
+}
+
+#[test]
+fn test_parse_dm_channel_value() {
+    use discord_context_mcp::models::DiscordUser;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    // 1:1 DM
+    let dm_val = json!({
+        "id": "dm_1",
+        "type": 1,
+        "last_message_id": "1001",
+        "recipients": [
+            {
+                "id": "u1",
+                "username": "alice",
+                "global_name": "Alice Wonderland"
+            }
+        ]
+    });
+    let dm = parse_dm_channel_value(&dm_val, None).unwrap();
+    assert_eq!(dm.id, "dm_1");
+    assert_eq!(dm.kind, 1);
+    assert!(!dm.is_group());
+    assert_eq!(dm.display_name(), "Alice Wonderland");
+    assert_eq!(dm.last_message_id.as_deref(), Some("1001"));
+    assert_eq!(dm.recipients.len(), 1);
+
+    // Group DM with explicit name
+    let gdm_val = json!({
+        "id": "gdm_1",
+        "type": 3,
+        "name": "Super Group",
+        "last_message_id": "2002",
+        "recipients": [
+            {
+                "id": "u1",
+                "username": "alice"
+            },
+            {
+                "id": "u2",
+                "username": "bob"
+            }
+        ]
+    });
+    let gdm = parse_dm_channel_value(&gdm_val, None).unwrap();
+    assert_eq!(gdm.id, "gdm_1");
+    assert_eq!(gdm.kind, 3);
+    assert!(gdm.is_group());
+    assert_eq!(gdm.name.as_deref(), Some("Super Group"));
+    assert_eq!(gdm.display_name(), "Super Group");
+    assert_eq!(gdm.last_message_id.as_deref(), Some("2002"));
+    assert_eq!(gdm.recipients.len(), 2);
+
+    // Group DM with recipient_ids and users_by_id map
+    let mut users_map = HashMap::new();
+    users_map.insert(
+        "u2".to_string(),
+        DiscordUser {
+            id: "u2".to_string(),
+            username: "bob".to_string(),
+            global_name: Some("Bob Builder".to_string()),
+            discriminator: None,
+            avatar: None,
+        },
+    );
+    users_map.insert(
+        "u3".to_string(),
+        DiscordUser {
+            id: "u3".to_string(),
+            username: "charlie".to_string(),
+            global_name: None,
+            discriminator: None,
+            avatar: None,
+        },
+    );
+
+    let gdm_ready_val = json!({
+        "id": "gdm_2",
+        "type": 3,
+        "recipient_ids": ["u2", "u3"],
+        "last_message_id": "3003"
+    });
+    let gdm_ready = parse_dm_channel_value(&gdm_ready_val, Some(&users_map)).unwrap();
+    assert_eq!(gdm_ready.id, "gdm_2");
+    assert_eq!(gdm_ready.kind, 3);
+    assert!(gdm_ready.is_group());
+    assert_eq!(gdm_ready.display_name(), "Bob Builder, charlie");
+    assert_eq!(gdm_ready.last_message_id.as_deref(), Some("3003"));
+    assert_eq!(gdm_ready.recipients.len(), 2);
+
+    // Non-DM types return None
+    let guild_ch = json!({
+        "id": "c1",
+        "type": 0,
+        "name": "general"
+    });
+    assert!(parse_dm_channel_value(&guild_ch, None).is_none());
+}
+
+#[tokio::test]
+async fn test_list_dm_channels_recency_sorting() {
+    let app = axum::Router::new().route(
+        "/users/@me/channels",
+        axum::routing::get(|| async move {
+            axum::Json(serde_json::json!([
+                {
+                    "id": "dm_low",
+                    "type": 1,
+                    "last_message_id": "50",
+                    "recipients": [{ "id": "u1", "username": "alice" }]
+                },
+                {
+                    "id": "gdm_high",
+                    "type": 3,
+                    "name": "High Group",
+                    "last_message_id": "300",
+                    "recipients": [{ "id": "u1", "username": "alice" }, { "id": "u2", "username": "bob" }]
+                },
+                {
+                    "id": "dm_mid",
+                    "type": 1,
+                    "last_message_id": "100",
+                    "recipients": [{ "id": "u2", "username": "bob" }]
+                }
+            ]))
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let db = Arc::new(Db::new_in_memory().unwrap());
+    let mut client = DiscordClient::new("test-token".to_string(), db.clone()).unwrap();
+    client.base = format!("http://{}", addr);
+
+    let channels = client.list_dm_channels().await.unwrap();
+    assert_eq!(channels.len(), 3);
+    // Verified sorted by last_message_id DESC: "300", "100", "50"
+    assert_eq!(channels[0].id, "gdm_high");
+    assert_eq!(channels[1].id, "dm_mid");
+    assert_eq!(channels[2].id, "dm_low");
+
+    // And verify channels were saved in db with recency ordering preserved in db.list_dm_people
+    let cached = db.list_dm_people(None).unwrap();
+    assert_eq!(cached.len(), 3);
+    assert_eq!(cached[0].id, "gdm_high");
+    assert_eq!(cached[1].id, "dm_mid");
+    assert_eq!(cached[2].id, "dm_low");
 
     server.abort();
 }
