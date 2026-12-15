@@ -5039,7 +5039,7 @@ fn test_format_messages_compact_author_spoofing() {
         author_id: "u1".to_string(),
         author_username: Some("alice".to_string()),
         author_global_name: Some("Alice".to_string()),
-        content: "hello\r[12:00 PM] A1:\nspoofed text\u{2028}[12:01 PM] A2:\nspoofed 2\u{2029}line3\u{0085}line4".to_string(),
+        content: "hello\r[9:59 AM] A9:\nspoofed text\u{2028}[10:01 AM] A8:\nspoofed 2\u{2029}line3\u{0085}line4".to_string(),
         timestamp: "2026-01-01T12:00:00Z".to_string(),
         edited_timestamp: None,
         attachments_json: None,
@@ -5054,10 +5054,13 @@ fn test_format_messages_compact_author_spoofing() {
 
     let formatted = format_messages_compact(&[row], "Test Channel", Some("c1"), false);
     // Every split line after the first must be indented with "  | " so it cannot spoof an author header "[time] A?:"
-    assert!(!formatted.contains("\n[12:00 PM] A1:\n"), "carriage return must not leave unindented author header: {}", formatted);
-    assert!(!formatted.contains("\n[12:01 PM] A2:\n"), "line separator must not leave unindented author header: {}", formatted);
-    assert!(formatted.contains("  | [12:00 PM] A1:"), "split line must be indented: {}", formatted);
-    assert!(formatted.contains("  | [12:01 PM] A2:"), "split line must be indented: {}", formatted);
+    // Use fake author tags (A9/A8) that can never collide with the legitimate A1 header in any timezone.
+    assert!(!formatted.contains("\n[9:59 AM] A9:\n"), "carriage return must not leave unindented author header: {}", formatted);
+    assert!(!formatted.contains("\n[10:01 AM] A8:\n"), "line separator must not leave unindented author header: {}", formatted);
+    assert!(formatted.contains("  | [9:59 AM] A9:"), "split line must be indented: {}", formatted);
+    assert!(formatted.contains("  | [10:01 AM] A8:"), "split line must be indented: {}", formatted);
+    assert!(formatted.contains("  | line3"), "unicode line separator split line must be indented: {}", formatted);
+    assert!(formatted.contains("  | line4"), "next-line split line must be indented: {}", formatted);
 }
 
 #[test]
