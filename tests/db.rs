@@ -50,6 +50,7 @@ fn test_db_crud_and_stats() {
         id: "dm1".to_string(),
         recipient: user2.clone(),
         kind: 1,
+        ..Default::default()
     };
     db.upsert_dm_channel(&dm1).unwrap();
 
@@ -412,6 +413,7 @@ fn test_find_and_list_helpers() {
         id: "dm99".to_string(),
         recipient: u.clone(),
         kind: 1,
+        ..Default::default()
     };
     db.upsert_dm_channel(&dm).unwrap();
 
@@ -681,6 +683,7 @@ fn test_dm_channels_migration_and_kind_persistence() {
             avatar: None,
         },
         kind: 1,
+        ..Default::default()
     };
     db.upsert_dm_channel(&dm_updated).unwrap();
 
@@ -740,11 +743,13 @@ fn test_get_message_by_id_and_find_exact_helpers() {
         id: "dm_exact1".to_string(),
         recipient: user.clone(),
         kind: 1,
+        ..Default::default()
     };
     let dm_group = DmChannel {
         id: "dm_group".to_string(),
         recipient: user.clone(),
         kind: 3, // Group DM
+        ..Default::default()
     };
     db.upsert_dm_channel(&dm1).unwrap();
     db.upsert_dm_channel(&dm_group).unwrap();
@@ -964,6 +969,7 @@ fn seed_account_data(db: &Db, tag: &str) {
         id: format!("dm_{}", tag),
         recipient: user.clone(),
         kind: 1,
+        ..Default::default()
     };
     db.upsert_dm_channel(&dm).unwrap();
 
@@ -1684,4 +1690,269 @@ fn test_message_type_and_call_persist_across_upsert_batch_and_update() {
         parsed.ended_timestamp.as_deref(),
         Some("2026-01-01T00:30:00Z")
     );
+}
+
+#[test]
+fn test_dm_channels_migration_recipients_and_last_message_id() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("cache.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        // Create legacy table with only older columns (no recipients_json, no last_message_id)
+        conn.execute_batch(
+            "CREATE TABLE dm_channels (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                name TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                kind INTEGER NOT NULL DEFAULT 1
+            );",
+        )
+        .unwrap();
+    }
+
+    // Opening with open_db runs init_schema and migration
+    let _db = open_db(tmp.path()).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = conn.prepare("PRAGMA table_info(dm_channels)").unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+    assert!(cols.contains(&"recipients_json".to_string()), "missing recipients_json column");
+    assert!(cols.contains(&"last_message_id".to_string()), "missing last_message_id column");
+}
+
+#[test]
+fn test_group_dm_persistence_recency_and_queries() {
+    let tmp = tempdir().unwrap();
+    let db = open_db(tmp.path()).unwrap();
+
+    let u1 = DiscordUser {
+        id: "u1".to_string(),
+        username: "alice".to_string(),
+        global_name: Some("Alice In Wonderland".to_string()),
+        discriminator: None,
+        avatar: None,
+    };
+    let u2 = DiscordUser {
+        id: "u2".to_string(),
+        username: "bob".to_string(),
+        global_name: None,
+        discriminator: None,
+        avatar: None,
+    };
+    let u3 = DiscordUser {
+        id: "u3".to_string(),
+        username: "charlie".to_string(),
+        global_name: Some("Charlie Brown".to_string()),
+        discriminator: None,
+        avatar: None,
+    };
+
+    // Group DM 1: custom name "Rust Devs", last_message_id "100"
+    let gdm1 = DmChannel {
+        id: "gdm1".to_string(),
+        recipient: u1.clone(),
+        kind: 3,
+        name: Some("Rust Devs".to_string()),
+        recipients: vec![u1.clone(), u2.clone()],
+        last_message_id: Some("100".to_string()),
+    };
+
+    // Group DM 2: unnamed, last_message_id "200"
+    let gdm2 = DmChannel {
+        id: "gdm2".to_string(),
+        recipient: u2.clone(),
+        kind: 3,
+        name: None,
+        recipients: vec![u2.clone(), u3.clone()],
+        last_message_id: Some("200".to_string()),
+    };
+
+    // 1:1 DM: last_message_id "150"
+    let dm1 = DmChannel {
+        id: "dm1".to_string(),
+        recipient: u1.clone(),
+        kind: 1,
+        name: None,
+        recipients: vec![u1.clone()],
+        last_message_id: Some("150".to_string()),
+    };
+
+    db.upsert_dm_channel(&gdm1).unwrap();
+    db.upsert_dm_channel(&gdm2).unwrap();
+    db.upsert_dm_channel(&dm1).unwrap();
+
+    // Verify no fake user was inserted into users table for the group DM channels
+    assert!(db.find_user("gdm1").unwrap().is_none(), "fake user gdm1 should not exist");
+    assert!(db.find_user("gdm2").unwrap().is_none(), "fake user gdm2 should not exist");
+
+    // Verify list_dm_people ordering: sorted by last_message_id DESC:
+    // "200" (gdm2) > "150" (dm1) > "100" (gdm1)
+    let all_dms = db.list_dm_people(None).unwrap();
+    assert_eq!(all_dms.len(), 3);
+    assert_eq!(all_dms[0].id, "gdm2");
+    assert_eq!(all_dms[1].id, "dm1");
+    assert_eq!(all_dms[2].id, "gdm1");
+
+    // Verify display_name logic
+    assert_eq!(all_dms[0].display_name(), "bob, Charlie Brown");
+    assert_eq!(all_dms[1].display_name(), "Alice In Wonderland");
+    assert_eq!(all_dms[2].display_name(), "Rust Devs");
+
+    // Test queries
+    let q_named = db.list_dm_people(Some("Rust Devs")).unwrap();
+    assert_eq!(q_named.len(), 1);
+    assert_eq!(q_named[0].id, "gdm1");
+
+    let q_member = db.list_dm_people(Some("charlie")).unwrap();
+    assert_eq!(q_member.len(), 1);
+    assert_eq!(q_member[0].id, "gdm2");
+
+    let q_cid = db.list_dm_people(Some("gdm1")).unwrap();
+    assert_eq!(q_cid.len(), 1);
+    assert_eq!(q_cid[0].id, "gdm1");
+
+    let q_group = db.list_dm_people(Some("group")).unwrap();
+    assert_eq!(q_group.len(), 2);
+    assert!(q_group.iter().any(|d| d.id == "gdm1"));
+    assert!(q_group.iter().any(|d| d.id == "gdm2"));
+}
+
+#[test]
+fn test_batch_upsert_messages_advances_dm_last_message_id() {
+    let tmp = tempdir().unwrap();
+    let db = open_db(tmp.path()).unwrap();
+
+    let u = DiscordUser {
+        id: "u_msg".to_string(),
+        username: "tester".to_string(),
+        global_name: None,
+        discriminator: None,
+        avatar: None,
+    };
+    db.upsert_user(&u).unwrap();
+
+    let dm = DmChannel {
+        id: "dm_advance".to_string(),
+        recipient: u.clone(),
+        kind: 1,
+        last_message_id: Some("100".to_string()),
+        ..Default::default()
+    };
+    db.upsert_dm_channel(&dm).unwrap();
+
+    // Insert newer message "150"
+    let msg1 = DiscordMessage {
+        id: "150".to_string(),
+        channel_id: "dm_advance".to_string(),
+        author: u.clone(),
+        content: "newer".to_string(),
+        timestamp: "2026-01-01T00:01:00Z".to_string(),
+        ..Default::default()
+    };
+    db.batch_upsert_messages(&[msg1]).unwrap();
+
+    let dms = db.list_dm_people(None).unwrap();
+    assert_eq!(dms[0].last_message_id.as_deref(), Some("150"));
+
+    // Insert older message "120" — should not regress last_message_id
+    let msg_old = DiscordMessage {
+        id: "120".to_string(),
+        channel_id: "dm_advance".to_string(),
+        author: u.clone(),
+        content: "older".to_string(),
+        timestamp: "2026-01-01T00:00:30Z".to_string(),
+        ..Default::default()
+    };
+    db.batch_upsert_messages(&[msg_old]).unwrap();
+
+    let dms_after_old = db.list_dm_people(None).unwrap();
+    assert_eq!(dms_after_old[0].last_message_id.as_deref(), Some("150"));
+
+    // Insert even newer message "200"
+    let msg2 = DiscordMessage {
+        id: "200".to_string(),
+        channel_id: "dm_advance".to_string(),
+        author: u.clone(),
+        content: "newest".to_string(),
+        timestamp: "2026-01-01T00:02:00Z".to_string(),
+        ..Default::default()
+    };
+    db.batch_upsert_messages(&[msg2]).unwrap();
+
+    let dms_after_new = db.list_dm_people(None).unwrap();
+    assert_eq!(dms_after_new[0].last_message_id.as_deref(), Some("200"));
+}
+
+#[test]
+fn test_group_dm_empty_username_stub_preserves_cached_users() {
+    let tmp = tempdir().unwrap();
+    let db = open_db(tmp.path()).unwrap();
+
+    let bob = DiscordUser {
+        id: "bob_id".to_string(),
+        username: "bob".to_string(),
+        global_name: Some("Bob Builder".to_string()),
+        discriminator: Some("0002".to_string()),
+        avatar: Some("av_bob".to_string()),
+    };
+    let carol = DiscordUser {
+        id: "carol_id".to_string(),
+        username: "carol".to_string(),
+        global_name: Some("Carol C".to_string()),
+        discriminator: None,
+        avatar: None,
+    };
+    db.upsert_user(&bob).unwrap();
+    db.upsert_user(&carol).unwrap();
+
+    // A Group DM parsed from `recipient_ids` yields stubs that carry an id but
+    // no username. Upserting such a stub must not clobber the real cached user.
+    let bob_stub = DiscordUser {
+        id: bob.id.clone(),
+        username: String::new(),
+        ..Default::default()
+    };
+    let gdm = DmChannel {
+        id: "gdm_stub_1".to_string(),
+        recipient: bob_stub.clone(),
+        kind: 3,
+        name: Some("Stubs".to_string()),
+        recipients: vec![bob_stub],
+        ..Default::default()
+    };
+    db.upsert_dm_channel(&gdm).unwrap();
+
+    let loaded = db.find_user("bob_id").unwrap().expect("bob should exist");
+    assert_eq!(loaded.username, "bob");
+    assert_eq!(loaded.global_name, Some("Bob Builder".to_string()));
+    assert_eq!(loaded.discriminator, Some("0002".to_string()));
+    assert_eq!(loaded.avatar, Some("av_bob".to_string()));
+
+    // The same guard applies to the single `recipient` fallback path. A
+    // whitespace-only username must count as empty too.
+    let carol_stub = DiscordUser {
+        id: carol.id.clone(),
+        username: "  ".to_string(),
+        ..Default::default()
+    };
+    let gdm2 = DmChannel {
+        id: "gdm_stub_2".to_string(),
+        recipient: carol_stub,
+        kind: 3,
+        name: Some("Stubs 2".to_string()),
+        recipients: vec![],
+        ..Default::default()
+    };
+    db.upsert_dm_channel(&gdm2).unwrap();
+
+    let loaded = db
+        .find_user("carol_id")
+        .unwrap()
+        .expect("carol should exist");
+    assert_eq!(loaded.username, "carol");
+    assert_eq!(loaded.global_name, Some("Carol C".to_string()));
 }

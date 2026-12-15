@@ -285,6 +285,7 @@ async fn test_read_tools_default_to_compact() {
         id: "dm_default".to_string(),
         kind: 1,
         recipient: user.clone(),
+        ..Default::default()
     })
     .unwrap();
     db.upsert_guild(&DiscordGuild {
@@ -1077,6 +1078,7 @@ async fn test_search_messages_person_dm_uses_live_rest_when_dm_cached() {
         id: "dm1".to_string(),
         recipient: user.clone(),
         kind: 1,
+        ..Default::default()
     };
     db.upsert_dm_channel(&dm).unwrap();
 
@@ -1447,6 +1449,7 @@ async fn test_search_messages_person_dm_empty_live_scopes_cache_to_dm() {
         id: "dm1".to_string(),
         recipient: user.clone(),
         kind: 1,
+        ..Default::default()
     };
     db.upsert_dm_channel(&dm).unwrap();
 
@@ -2052,11 +2055,13 @@ async fn test_write_tools_disambiguation() {
         id: "dm_101".to_string(),
         recipient: user1.clone(),
         kind: 1,
+        ..Default::default()
     }).unwrap();
     db.upsert_dm_channel(&discord_context_mcp::models::DmChannel {
         id: "dm_102".to_string(),
         recipient: user2.clone(),
         kind: 1,
+        ..Default::default()
     }).unwrap();
 
     let client = Arc::new(DiscordClient::new("dummy".to_string(), db.clone()).unwrap());
@@ -3604,6 +3609,7 @@ async fn test_read_dm_with_and_read_channel_cache_only_and_compact() {
         id: "dm_c1".to_string(),
         kind: 1,
         recipient: user.clone(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -3765,6 +3771,7 @@ async fn test_export_cached_chat_tool() {
         id: "dm_dave".to_string(),
         kind: 1,
         recipient: user.clone(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -4283,6 +4290,7 @@ async fn test_embeds_persistence_and_compact_rendering() {
         id: "c_embed".to_string(),
         kind: 1,
         recipient: user.clone(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -4339,6 +4347,7 @@ async fn test_council_round_2_validation_security_and_sanitization() {
         id: "c_dm_c2".to_string(),
         kind: 1,
         recipient: user.clone(),
+        ..Default::default()
     };
     db.upsert_dm_channel(&dm).unwrap();
 
@@ -5306,6 +5315,459 @@ async fn test_refresh_note_placement_keeps_trailing_cursors() {
     let text = res["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Note: live refresh failed"), "must contain refresh note: {}", text);
     assert!(text.trim_end().ends_with("next_after: 1001"), "text must end with next_after cursor: {}", text);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_list_dm_people_cache_only_and_group_dm() {
+    let db = Arc::new(Db::new_in_memory().unwrap());
+
+    let u1 = discord_context_mcp::models::DiscordUser {
+        id: "u_mcp1".to_string(),
+        username: "alice_mcp".to_string(),
+        global_name: Some("Alice MCP".to_string()),
+        discriminator: None,
+        avatar: None,
+    };
+    let u2 = discord_context_mcp::models::DiscordUser {
+        id: "u_mcp2".to_string(),
+        username: "bob_mcp".to_string(),
+        global_name: None,
+        discriminator: None,
+        avatar: None,
+    };
+    db.upsert_user(&u1).unwrap();
+    db.upsert_user(&u2).unwrap();
+
+    // 1:1 DM with alice: last_message_id = "500"
+    let dm1 = discord_context_mcp::models::DmChannel {
+        id: "dm_11".to_string(),
+        recipient: u1.clone(),
+        kind: 1,
+        recipients: vec![u1.clone()],
+        last_message_id: Some("500".to_string()),
+        ..Default::default()
+    };
+    // Group DM with alice & bob: custom name "Squad", last_message_id = "900"
+    let gdm = discord_context_mcp::models::DmChannel {
+        id: "gdm_99".to_string(),
+        recipient: u1.clone(),
+        kind: 3,
+        name: Some("Squad".to_string()),
+        recipients: vec![u1.clone(), u2.clone()],
+        last_message_id: Some("900".to_string()),
+    };
+
+    db.upsert_dm_channel(&dm1).unwrap();
+    db.upsert_dm_channel(&gdm).unwrap();
+
+    let ctx = AppContext::new(db.clone(), None);
+
+    let res = call_tool(
+        &ctx,
+        "list_dm_people",
+        &json!({
+            "cacheOnly": true
+        }),
+    )
+    .await
+    .unwrap();
+
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("**type**: group_dm"));
+    assert!(text.contains("**type**: dm"));
+    assert!(text.contains("**name**: Squad"));
+    assert!(text.contains("**channelId**: gdm_99"));
+    assert!(text.contains("**channelId**: dm_11"));
+    assert!(text.contains("**members**: Alice MCP (@alice_mcp), @bob_mcp"));
+    assert!(text.contains("**lastMessageId**: 900"));
+    assert!(text.contains("**lastMessageId**: 500"));
+
+    // Verify Squad (900) appears before Alice (500)
+    let squad_pos = text.find("gdm_99").unwrap();
+    let alice_pos = text.find("dm_11").unwrap();
+    assert!(squad_pos < alice_pos, "Squad (newer) must appear before Alice (older)");
+}
+
+#[tokio::test]
+async fn test_group_dm_read_and_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(open_db(tmp.path()).unwrap());
+
+    let u1 = discord_context_mcp::models::DiscordUser {
+        id: "u_alpha1".to_string(),
+        username: "alpha_one".to_string(),
+        global_name: Some("Alpha One".to_string()),
+        discriminator: None,
+        avatar: None,
+    };
+    let u2 = discord_context_mcp::models::DiscordUser {
+        id: "u_alpha2".to_string(),
+        username: "alpha_two".to_string(),
+        global_name: Some("Alpha Two".to_string()),
+        discriminator: None,
+        avatar: None,
+    };
+    db.upsert_user(&u1).unwrap();
+    db.upsert_user(&u2).unwrap();
+
+    let gdm = discord_context_mcp::models::DmChannel {
+        id: "gdm_alpha".to_string(),
+        recipient: u1.clone(),
+        kind: 3,
+        name: Some("Alpha Team".to_string()),
+        recipients: vec![u1.clone(), u2.clone()],
+        last_message_id: Some("200".to_string()),
+    };
+    db.upsert_dm_channel(&gdm).unwrap();
+
+    let msg = discord_context_mcp::models::DiscordMessage {
+        id: "200".to_string(),
+        channel_id: "gdm_alpha".to_string(),
+        author: u1.clone(),
+        content: "Mission briefing".to_string(),
+        timestamp: "2026-01-01T12:00:00Z".to_string(),
+        ..Default::default()
+    };
+    db.upsert_message(&msg).unwrap();
+
+    let ctx = AppContext::new(db.clone(), None);
+
+    // 1. Read by Group DM name
+    let res_name = call_tool(
+        &ctx,
+        "read_dm_with",
+        &json!({
+            "person": "Alpha Team",
+            "cacheOnly": true
+        }),
+    )
+    .await
+    .unwrap();
+    let text_name = res_name["content"][0]["text"].as_str().unwrap();
+    assert!(text_name.contains("# Group DM: Alpha Team (channel: gdm_alpha)"));
+    assert!(text_name.contains("Mission briefing"));
+
+    // 2. Read by Group DM channel ID
+    let res_cid = call_tool(
+        &ctx,
+        "read_dm_with",
+        &json!({
+            "person": "gdm_alpha",
+            "cacheOnly": true
+        }),
+    )
+    .await
+    .unwrap();
+    let text_cid = res_cid["content"][0]["text"].as_str().unwrap();
+    assert!(text_cid.contains("# Group DM: Alpha Team (channel: gdm_alpha)"));
+
+    // 3. Read by member name
+    let res_mem = call_tool(
+        &ctx,
+        "read_dm_with",
+        &json!({
+            "person": "alpha_one",
+            "cacheOnly": true
+        }),
+    )
+    .await
+    .unwrap();
+    let text_mem = res_mem["content"][0]["text"].as_str().unwrap();
+    assert!(text_mem.contains("# Group DM: Alpha Team (channel: gdm_alpha)"));
+
+    // 4. Export cached chat
+    let res_exp = call_tool(
+        &ctx,
+        "export_cached_chat",
+        &json!({
+            "person": "Alpha Team"
+        }),
+    )
+    .await
+    .unwrap();
+    let exp_json: serde_json::Value = serde_json::from_str(res_exp["content"][0]["text"].as_str().unwrap()).unwrap();
+    let file_path = exp_json["filePath"].as_str().unwrap();
+    assert!(file_path.contains("group_dm_Alpha_Team"), "export filename should start with group_dm_Alpha_Team: {}", file_path);
+    assert_eq!(exp_json["messageCount"], 1);
+}
+
+#[tokio::test]
+async fn test_group_dm_search_messages_no_author_filter() {
+    let db = Arc::new(Db::new_in_memory().unwrap());
+
+    let u1 = discord_context_mcp::models::DiscordUser {
+        id: "u_s1".to_string(),
+        username: "alice_s".to_string(),
+        global_name: Some("Alice S".to_string()),
+        discriminator: None,
+        avatar: None,
+    };
+    let u2 = discord_context_mcp::models::DiscordUser {
+        id: "u_s2".to_string(),
+        username: "bob_s".to_string(),
+        global_name: Some("Bob S".to_string()),
+        discriminator: None,
+        avatar: None,
+    };
+    db.upsert_user(&u1).unwrap();
+    db.upsert_user(&u2).unwrap();
+
+    let gdm = discord_context_mcp::models::DmChannel {
+        id: "gdm_search_chan".to_string(),
+        recipient: u1.clone(),
+        kind: 3,
+        name: Some("Search Group".to_string()),
+        recipients: vec![u1.clone(), u2.clone()],
+        last_message_id: Some("102".to_string()),
+    };
+    db.upsert_dm_channel(&gdm).unwrap();
+
+    let m1 = discord_context_mcp::models::DiscordMessage {
+        id: "101".to_string(),
+        channel_id: "gdm_search_chan".to_string(),
+        author: u1.clone(),
+        content: "Important update from Alice".to_string(),
+        timestamp: "2026-01-01T10:00:00Z".to_string(),
+        ..Default::default()
+    };
+    let m2 = discord_context_mcp::models::DiscordMessage {
+        id: "102".to_string(),
+        channel_id: "gdm_search_chan".to_string(),
+        author: u2.clone(),
+        content: "Important reply from Bob".to_string(),
+        timestamp: "2026-01-01T10:01:00Z".to_string(),
+        ..Default::default()
+    };
+    db.batch_upsert_messages(&[m1, m2]).unwrap();
+
+    let ctx = AppContext::new(db.clone(), None);
+
+    let res = call_tool(
+        &ctx,
+        "search_messages",
+        &json!({
+            "person": "Search Group",
+            "text": "Important"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let text = res["content"][0]["text"].as_str().unwrap();
+    // Both messages from Alice AND Bob must be in the search results!
+    assert!(text.contains("Important update from Alice"), "Alice's message must be found: {}", text);
+    assert!(text.contains("Important reply from Bob"), "Bob's message must be found: {}", text);
+}
+
+#[tokio::test]
+async fn test_send_dm_rejects_group_dm() {
+    // The Group DM rejection now happens only after the live refresh, so the
+    // refresh must succeed and still return a Group DM for this person.
+    let app = axum::Router::new().route(
+        "/users/@me/channels",
+        axum::routing::get(|| async {
+            axum::Json(json!([
+                {
+                    "id": "gdm_send_test",
+                    "type": 3,
+                    "name": "No Sending Here",
+                    "last_message_id": "999",
+                    "recipients": [
+                        { "id": "u_g1", "username": "user_one" },
+                        { "id": "u_g2", "username": "user_two" }
+                    ]
+                }
+            ]))
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let db = Arc::new(Db::new_in_memory().unwrap());
+
+    let u1 = discord_context_mcp::models::DiscordUser {
+        id: "u_g1".to_string(),
+        username: "user_one".to_string(),
+        global_name: None,
+        discriminator: None,
+        avatar: None,
+    };
+    let u2 = discord_context_mcp::models::DiscordUser {
+        id: "u_g2".to_string(),
+        username: "user_two".to_string(),
+        global_name: None,
+        discriminator: None,
+        avatar: None,
+    };
+    db.upsert_user(&u1).unwrap();
+    db.upsert_user(&u2).unwrap();
+
+    let gdm = discord_context_mcp::models::DmChannel {
+        id: "gdm_send_test".to_string(),
+        recipient: u1.clone(),
+        kind: 3,
+        name: Some("No Sending Here".to_string()),
+        recipients: vec![u1.clone(), u2.clone()],
+        last_message_id: Some("999".to_string()),
+    };
+    db.upsert_dm_channel(&gdm).unwrap();
+
+    let mut client = DiscordClient::new("test-token".to_string(), db.clone()).unwrap();
+    client.base = format!("http://{}", addr);
+    let allow_writes = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let write_circuit_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let repaint_signal = Arc::new(tokio::sync::Mutex::new(None));
+    let ctx = AppContext::with_write_state(
+        db.clone(),
+        Some(Arc::new(client)),
+        allow_writes,
+        write_circuit_open,
+        repaint_signal,
+    );
+
+    let res = call_tool(
+        &ctx,
+        "send_dm",
+        &json!({
+            "person": "No Sending Here",
+            "content": "Hello group"
+        }),
+    )
+    .await;
+
+    assert!(res.is_err());
+    let err = res.unwrap_err();
+    assert_eq!(
+        err,
+        "Sending to Group DMs is not supported; send_dm only sends to existing 1:1 DMs."
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_send_dm_refreshes_and_finds_new_1on1_dm_despite_cached_group_dm() {
+    // A cached Group DM contains Bob, but the user has since opened a fresh
+    // 1:1 DM with Bob. send_dm must refresh /users/@me/channels before deciding
+    // that "bob" refers to a Group DM and rejecting the send.
+    let app = axum::Router::new()
+        .route(
+            "/users/@me",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "id": "me", "username": "me_user" }))
+            }),
+        )
+        .route(
+            "/users/@me/channels",
+            axum::routing::get(|| async {
+                axum::Json(json!([
+                    {
+                        "id": "gdm_bob",
+                        "type": 3,
+                        "name": "Bob & Me",
+                        "recipients": [
+                            { "id": "bob", "username": "bob" },
+                            { "id": "me", "username": "me_user" }
+                        ]
+                    },
+                    {
+                        "id": "dm_bob_new",
+                        "type": 1,
+                        "recipients": [
+                            { "id": "bob", "username": "bob", "global_name": "Bob B" }
+                        ]
+                    }
+                ]))
+            }),
+        )
+        .route(
+            "/channels/dm_bob_new/messages",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "id": "sent_msg",
+                    "channel_id": "dm_bob_new",
+                    "author": { "id": "me", "username": "me_user" },
+                    "content": "hi bob",
+                    "timestamp": "2026-01-01T12:00:00Z"
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let db = Arc::new(Db::new_in_memory().unwrap());
+    let mut client = DiscordClient::new("test-token".to_string(), db.clone()).unwrap();
+    client.base = format!("http://{}", addr);
+    // init() establishes the cached account before seeding, so the Group DM we
+    // add below survives (init clears the cache on a new account).
+    client.init().await.unwrap();
+
+    // Seed the stale cache: only a Group DM containing Bob, no 1:1 DM.
+    let bob = discord_context_mcp::models::DiscordUser {
+        id: "bob".to_string(),
+        username: "bob".to_string(),
+        ..Default::default()
+    };
+    let me = discord_context_mcp::models::DiscordUser {
+        id: "me".to_string(),
+        username: "me_user".to_string(),
+        ..Default::default()
+    };
+    let stale_gdm = discord_context_mcp::models::DmChannel {
+        id: "gdm_bob".to_string(),
+        recipient: bob.clone(),
+        kind: 3,
+        name: Some("Bob & Me".to_string()),
+        recipients: vec![bob, me],
+        ..Default::default()
+    };
+    db.upsert_dm_channel(&stale_gdm).unwrap();
+
+    // Pre-condition: without a 1:1 DM cached, a lookup for "bob" finds nothing.
+    assert!(db.find_dm_channels_exact("bob").unwrap().is_empty());
+
+    let allow_writes = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let write_circuit_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let repaint_signal = Arc::new(tokio::sync::Mutex::new(None));
+    let ctx = AppContext::with_write_state(
+        db.clone(),
+        Some(Arc::new(client)),
+        allow_writes,
+        write_circuit_open,
+        repaint_signal,
+    );
+
+    let res = call_tool(
+        &ctx,
+        "send_dm",
+        &json!({ "person": "bob", "content": "hi bob" }),
+    )
+    .await;
+
+    assert!(res.is_ok(), "send_dm failed: {:?}", res);
+    let text = res.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(
+        text.contains("[id:sent_msg]"),
+        "unexpected response: {}",
+        text
+    );
+
+    // The live refresh must have cached the newly opened 1:1 DM with Bob.
+    let dms = db.find_dm_channels_exact("bob").unwrap();
+    assert!(
+        dms.iter().any(|d| d.id == "dm_bob_new" && !d.is_group()),
+        "refreshed 1:1 DM should be cached"
+    );
 
     server.abort();
 }

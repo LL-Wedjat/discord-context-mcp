@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -9,7 +10,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    DiscordChannel, DiscordGuild, DiscordMessage, DiscordUser, DmChannel, PartialDiscordMessage,
+    cmp_snowflake, DiscordChannel, DiscordGuild, DiscordMessage, DiscordUser, DmChannel,
+    PartialDiscordMessage,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -167,6 +169,8 @@ impl Db {
                  user_id TEXT,
                  name TEXT,
                  kind INTEGER NOT NULL DEFAULT 1,
+                 recipients_json TEXT,
+                 last_message_id TEXT,
                  updated_at INTEGER
              );
 
@@ -204,21 +208,27 @@ impl Db {
              );",
         )?;
 
-        // Legacy migration: check if dm_channels has 'kind' column
-        let mut has_kind = false;
-        let mut stmt = conn.prepare("PRAGMA table_info(dm_channels)")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        for col in rows {
-            if col? == "kind" {
-                has_kind = true;
-                break;
+        // Legacy migration: check if dm_channels has 'kind', 'recipients_json', 'last_message_id' columns
+        let dm_columns: std::collections::HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(dm_channels)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut cols = std::collections::HashSet::new();
+            for col in rows {
+                cols.insert(col?);
             }
-        }
-        if !has_kind {
+            cols
+        };
+        if !dm_columns.contains("kind") {
             conn.execute(
                 "ALTER TABLE dm_channels ADD COLUMN kind INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !dm_columns.contains("recipients_json") {
+            conn.execute("ALTER TABLE dm_channels ADD COLUMN recipients_json TEXT", [])?;
+        }
+        if !dm_columns.contains("last_message_id") {
+            conn.execute("ALTER TABLE dm_channels ADD COLUMN last_message_id TEXT", [])?;
         }
 
         // Legacy migration: older caches had no message type / call payload columns.
@@ -412,24 +422,81 @@ impl Db {
     }
 
     pub fn upsert_dm_channel(&self, dm: &DmChannel) -> Result<()> {
-        self.upsert_user(&dm.recipient)?;
+        for u in &dm.recipients {
+            if !u.id.is_empty() && !u.username.trim().is_empty() {
+                self.upsert_user(u)?;
+            }
+        }
+        if dm.recipients.is_empty()
+            && !dm.recipient.id.is_empty()
+            && !dm.recipient.username.trim().is_empty()
+            && !(dm.kind == 3 && dm.recipient.id == dm.id)
+        {
+            self.upsert_user(&dm.recipient)?;
+        }
+
         let conn = self.conn.lock().unwrap();
         let now = current_timestamp_ms();
-        let display_name = dm
-            .recipient
-            .global_name
-            .clone()
-            .unwrap_or_else(|| dm.recipient.username.clone());
+
+        let user_id = dm
+            .recipients
+            .first()
+            .map(|u| u.id.as_str())
+            .or_else(|| {
+                (!dm.recipient.id.is_empty() && !(dm.kind == 3 && dm.recipient.id == dm.id))
+                    .then_some(dm.recipient.id.as_str())
+            });
+
+        let name = if dm.kind == 3 {
+            dm.name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        } else {
+            Some(dm.display_name())
+        };
+
+        let recipients_json = if !dm.recipients.is_empty() {
+            Some(serde_json::to_string(&dm.recipients)?)
+        } else if !dm.recipient.id.is_empty() && dm.kind != 3 {
+            Some(serde_json::to_string(&[&dm.recipient])?)
+        } else {
+            None
+        };
+
+        let last_message_id = dm
+            .last_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         conn.execute(
-            "INSERT INTO dm_channels (id, user_id, name, kind, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO dm_channels (id, user_id, name, kind, recipients_json, last_message_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                  user_id = excluded.user_id,
                  name = excluded.name,
                  kind = excluded.kind,
+                 recipients_json = COALESCE(excluded.recipients_json, dm_channels.recipients_json),
+                 last_message_id = CASE
+                     WHEN excluded.last_message_id IS NULL OR excluded.last_message_id = '' THEN dm_channels.last_message_id
+                     WHEN dm_channels.last_message_id IS NULL OR dm_channels.last_message_id = '' THEN excluded.last_message_id
+                     WHEN LENGTH(excluded.last_message_id) > LENGTH(dm_channels.last_message_id) THEN excluded.last_message_id
+                     WHEN LENGTH(excluded.last_message_id) < LENGTH(dm_channels.last_message_id) THEN dm_channels.last_message_id
+                     WHEN excluded.last_message_id > dm_channels.last_message_id THEN excluded.last_message_id
+                     ELSE dm_channels.last_message_id
+                 END,
                  updated_at = excluded.updated_at",
-            params![dm.id, dm.recipient.id, display_name, dm.kind, now],
+            params![
+                dm.id,
+                user_id,
+                name,
+                dm.kind,
+                recipients_json,
+                last_message_id,
+                now
+            ],
         )?;
         Ok(())
     }
@@ -642,6 +709,35 @@ impl Db {
                     created_at_ms,
                     now,
                 ]).with_context(|| format!("Failed to upsert message {} in batch", message.id))?;
+            }
+
+            let mut channel_max_msg: HashMap<&str, &str> = HashMap::new();
+            for message in messages {
+                channel_max_msg
+                    .entry(&message.channel_id)
+                    .and_modify(|cur| {
+                        if cmp_snowflake(&message.id, cur).is_gt() {
+                            *cur = &message.id;
+                        }
+                    })
+                    .or_insert(&message.id);
+            }
+
+            let mut update_dm_stmt = tx.prepare(
+                "UPDATE dm_channels SET
+                     last_message_id = CASE
+                         WHEN last_message_id IS NULL OR last_message_id = '' THEN ?1
+                         WHEN LENGTH(?1) > LENGTH(last_message_id) THEN ?1
+                         WHEN LENGTH(?1) < LENGTH(last_message_id) THEN last_message_id
+                         WHEN ?1 > last_message_id THEN ?1
+                         ELSE last_message_id
+                     END,
+                     updated_at = ?2
+                 WHERE id = ?3",
+            ).context("Failed to prepare dm_channels last_message_id update statement")?;
+
+            for (ch_id, max_id) in channel_max_msg {
+                update_dm_stmt.execute(params![max_id, now, ch_id])?;
             }
         }
 
@@ -1117,54 +1213,149 @@ impl Db {
 
     pub fn list_dm_people(&self, query: Option<&str>) -> Result<Vec<DmChannel>> {
         let conn = self.conn.lock().unwrap();
-        let (sql, params): (String, Vec<rusqlite::types::Value>) = match query {
-            Some(q) if !q.trim().is_empty() => {
-                let pat = format!(
-                    "%{}%",
-                    q.trim()
-                        .replace('\\', "\\\\")
-                        .replace('%', "\\%")
-                        .replace('_', "\\_")
-                );
-                (
-                    "SELECT dm.id, u.id, u.username, u.global_name, u.discriminator, u.avatar, dm.kind
-                     FROM dm_channels dm
-                     JOIN users u ON dm.user_id = u.id
-                     WHERE u.username LIKE ?1 ESCAPE '\\' OR u.global_name LIKE ?1 ESCAPE '\\' OR dm.name LIKE ?1 ESCAPE '\\'
-                     ORDER BY dm.updated_at DESC".to_string(),
-                    vec![pat.into()],
-                )
-            }
-            _ => (
-                "SELECT dm.id, u.id, u.username, u.global_name, u.discriminator, u.avatar, dm.kind
-                 FROM dm_channels dm
-                 JOIN users u ON dm.user_id = u.id
-                 ORDER BY dm.updated_at DESC"
-                    .to_string(),
-                vec![],
-            ),
-        };
+        let sql = "SELECT dm.id, dm.user_id, u.username, u.global_name, u.discriminator, u.avatar, dm.kind, dm.name, dm.recipients_json, dm.last_message_id
+                   FROM dm_channels dm
+                   LEFT JOIN users u ON dm.user_id = u.id
+                   ORDER BY
+                     (dm.last_message_id IS NOT NULL AND dm.last_message_id != '') DESC,
+                     LENGTH(COALESCE(dm.last_message_id, '')) DESC,
+                     COALESCE(dm.last_message_id, '') DESC,
+                     dm.updated_at DESC";
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
-            Ok(DmChannel {
-                id: r.get(0)?,
-                recipient: DiscordUser {
-                    id: r.get(1)?,
-                    username: r.get(2)?,
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            let recipients_json: Option<String> = r.get(8)?;
+            let mut recipients: Vec<DiscordUser> = recipients_json
+                .as_deref()
+                .and_then(|json_str| serde_json::from_str(json_str).ok())
+                .unwrap_or_default();
+
+            let dm_kind: i32 = r.get(6)?;
+            let dm_name: Option<String> = r.get(7)?;
+            let user_id_opt: Option<String> = r.get(1)?;
+            let username_opt: Option<String> = r.get(2)?;
+
+            let recipient = if let Some(first) = recipients.first() {
+                first.clone()
+            } else if let Some(username) = username_opt {
+                DiscordUser {
+                    id: user_id_opt.unwrap_or_default(),
+                    username,
                     global_name: r.get(3)?,
                     discriminator: r.get(4)?,
                     avatar: r.get(5)?,
-                },
-                kind: r.get(6)?,
+                }
+            } else {
+                DiscordUser {
+                    id: String::new(),
+                    username: dm_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Group DM")
+                        .to_string(),
+                    ..Default::default()
+                }
+            };
+
+            if recipients.is_empty() && !recipient.id.is_empty() && dm_kind != 3 {
+                recipients = vec![recipient.clone()];
+            }
+
+            let name = if dm_kind == 3 {
+                dm_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+
+            let last_message_id: Option<String> = r.get(9)?;
+
+            Ok(DmChannel {
+                id: r.get(0)?,
+                recipient,
+                kind: dm_kind,
+                name,
+                recipients,
+                last_message_id,
             })
         })?;
 
-        let mut dms = Vec::new();
+        let mut all_dms = Vec::new();
         for d in rows {
-            dms.push(d?);
+            all_dms.push(d?);
         }
-        Ok(dms)
+
+        let q = match query {
+            Some(q) if !q.trim().is_empty() => q.trim(),
+            _ => return Ok(all_dms),
+        };
+
+        let q_lower = q.to_lowercase();
+        let tokens: Vec<&str> = q
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let filtered = all_dms
+            .into_iter()
+            .filter(|dm| {
+                if dm.id.eq_ignore_ascii_case(q) {
+                    return true;
+                }
+                if dm.display_name().to_lowercase().contains(&q_lower) {
+                    return true;
+                }
+                if let Some(ref n) = dm.name {
+                    if n.to_lowercase().contains(&q_lower) {
+                        return true;
+                    }
+                }
+                if dm.recipient.id.eq_ignore_ascii_case(q)
+                    || dm.recipient.username.to_lowercase().contains(&q_lower)
+                    || dm
+                        .recipient
+                        .global_name
+                        .as_deref()
+                        .map(|gn| gn.to_lowercase().contains(&q_lower))
+                        .unwrap_or(false)
+                {
+                    return true;
+                }
+                if dm.recipients.iter().any(|u| {
+                    u.id.eq_ignore_ascii_case(q)
+                        || u.username.to_lowercase().contains(&q_lower)
+                        || u.global_name
+                            .as_deref()
+                            .map(|gn| gn.to_lowercase().contains(&q_lower))
+                            .unwrap_or(false)
+                }) {
+                    return true;
+                }
+                if dm.kind == 3 && ("group dm".contains(&q_lower) || q_lower == "group") {
+                    return true;
+                }
+                if dm.kind == 3 && tokens.len() > 1 {
+                    let all_tokens_match = tokens.iter().all(|tok| {
+                        let tok_lower = tok.to_lowercase();
+                        let in_display = dm.display_name().to_lowercase().contains(&tok_lower);
+                        let in_members = dm.recipients.iter().any(|u| {
+                            u.username.to_lowercase().contains(&tok_lower)
+                                || u.global_name
+                                    .as_deref()
+                                    .map(|gn| gn.to_lowercase().contains(&tok_lower))
+                                    .unwrap_or(false)
+                        });
+                        in_display || in_members
+                    });
+                    if all_tokens_match {
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect();
+
+        Ok(filtered)
     }
 
     pub fn find_user(&self, query: &str) -> Result<Option<DiscordUser>> {
@@ -1347,23 +1538,36 @@ impl Db {
             return Ok(vec![]);
         }
         let conn = self.conn.lock().unwrap();
-        let sql = "SELECT dm.id, u.id, u.username, u.global_name, u.discriminator, u.avatar, dm.kind
+        let sql = "SELECT dm.id, u.id, u.username, u.global_name, u.discriminator, u.avatar, dm.kind, dm.recipients_json, dm.last_message_id
                    FROM dm_channels dm
                    JOIN users u ON dm.user_id = u.id
                    WHERE dm.kind = 1 AND (dm.id = ?1 OR u.id = ?1 OR u.username = ?1 COLLATE NOCASE OR u.global_name = ?1 COLLATE NOCASE)
                    ORDER BY dm.updated_at DESC";
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params![q], |r| {
+            let recipient = DiscordUser {
+                id: r.get(1)?,
+                username: r.get(2)?,
+                global_name: r.get(3)?,
+                discriminator: r.get(4)?,
+                avatar: r.get(5)?,
+            };
+            let recipients_json: Option<String> = r.get(7)?;
+            let mut recipients: Vec<DiscordUser> = recipients_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            if recipients.is_empty() && !recipient.id.is_empty() {
+                recipients = vec![recipient.clone()];
+            }
+            let last_message_id: Option<String> = r.get(8)?;
             Ok(DmChannel {
                 id: r.get(0)?,
-                recipient: DiscordUser {
-                    id: r.get(1)?,
-                    username: r.get(2)?,
-                    global_name: r.get(3)?,
-                    discriminator: r.get(4)?,
-                    avatar: r.get(5)?,
-                },
+                recipient,
                 kind: r.get(6)?,
+                name: None,
+                recipients,
+                last_message_id,
             })
         })?;
         let mut dms = Vec::new();

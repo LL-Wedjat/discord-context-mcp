@@ -14,7 +14,8 @@ use tracing::{debug, info, warn};
 
 use crate::db::Db;
 use crate::models::{
-    DiscordChannel, DiscordGuild, DiscordMessage, DiscordUser, DmChannel, PartialDiscordMessage,
+    cmp_snowflake, DiscordChannel, DiscordGuild, DiscordMessage, DiscordUser, DmChannel,
+    PartialDiscordMessage,
 };
 
 const DEFAULT_BASE_URL: &str = "https://discord.com/api/v10";
@@ -202,6 +203,92 @@ pub fn parse_search_response(value: &serde_json::Value) -> Result<Vec<DiscordMes
         }
     }
     Ok(messages)
+}
+
+pub fn parse_dm_channel_value(
+    item: &serde_json::Value,
+    users_by_id: Option<&HashMap<String, DiscordUser>>,
+) -> Option<DmChannel> {
+    let kind = item.get("type").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    if kind != 1 && kind != 3 {
+        return None;
+    }
+
+    let id = item.get("id").and_then(|v| v.as_str())?.to_string();
+    if id.is_empty() {
+        return None;
+    }
+
+    let last_message_id = item
+        .get("last_message_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut recipients: Vec<DiscordUser> = Vec::new();
+    if let Some(arr) = item.get("recipients").and_then(|v| v.as_array()) {
+        for u_val in arr {
+            if let Ok(u) = serde_json::from_value::<DiscordUser>(u_val.clone()) {
+                if !u.id.is_empty() {
+                    recipients.push(u);
+                }
+            }
+        }
+    }
+
+    if recipients.is_empty() {
+        if let Some(arr) = item.get("recipient_ids").and_then(|v| v.as_array()) {
+            for id_val in arr {
+                if let Some(uid) = id_val.as_str() {
+                    if !uid.is_empty() {
+                        if let Some(user) = users_by_id.and_then(|m| m.get(uid)) {
+                            recipients.push(user.clone());
+                        } else {
+                            recipients.push(DiscordUser {
+                                id: uid.to_string(),
+                                username: String::new(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if kind == 1 {
+        let first = recipients.first()?.clone();
+        Some(DmChannel {
+            id,
+            recipient: first.clone(),
+            kind: 1,
+            name: None,
+            recipients: vec![first],
+            last_message_id,
+        })
+    } else {
+        let recipient = recipients.first().cloned().unwrap_or_else(|| DiscordUser {
+            id: String::new(),
+            username: name.clone().unwrap_or_else(|| "Group DM".to_string()),
+            ..Default::default()
+        });
+        Some(DmChannel {
+            id,
+            recipient,
+            kind: 3,
+            name,
+            recipients,
+            last_message_id,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -863,71 +950,20 @@ impl DiscordClient {
 
         let mut result = Vec::new();
         for item in raw_arr {
-            let kind = item.get("type").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-            let id = match item.get("id").and_then(|v| v.as_str()) {
-                Some(id) => id.to_string(),
-                None => continue,
-            };
-
-            if kind == 1 {
-                // Direct Message
-                if let Some(recipients) = item.get("recipients").and_then(|v| v.as_array()) {
-                    if let Some(rec_val) = recipients.first() {
-                        if let Ok(rec_user) = serde_json::from_value::<DiscordUser>(rec_val.clone())
-                        {
-                            let dm = DmChannel {
-                                id: id.clone(),
-                                recipient: rec_user,
-                                kind: 1,
-                            };
-                            let _ = self.db.upsert_dm_channel(&dm);
-                            result.push(dm);
-                        }
-                    }
-                }
-            } else if kind == 3 {
-                // Group DM
-                let channel_name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-
-                let mut first_rec_user = None;
-                if let Some(recipients) = item.get("recipients").and_then(|v| v.as_array()) {
-                    if let Some(rec_val) = recipients.first() {
-                        first_rec_user =
-                            serde_json::from_value::<DiscordUser>(rec_val.clone()).ok();
-                    }
-                }
-
-                let final_rec = if let Some(name) = channel_name {
-                    DiscordUser {
-                        id: id.clone(),
-                        username: name,
-                        global_name: None,
-                        discriminator: None,
-                        avatar: None,
-                    }
-                } else {
-                    first_rec_user.unwrap_or_else(|| DiscordUser {
-                        id: id.clone(),
-                        username: "Group DM".to_string(),
-                        global_name: None,
-                        discriminator: None,
-                        avatar: None,
-                    })
-                };
-
-                let dm = DmChannel {
-                    id: id.clone(),
-                    recipient: final_rec,
-                    kind: 3,
-                };
+            if let Some(dm) = parse_dm_channel_value(&item, None) {
                 let _ = self.db.upsert_dm_channel(&dm);
                 result.push(dm);
             }
         }
+
+        result.sort_by(|a, b| {
+            match (&a.last_message_id, &b.last_message_id) {
+                (Some(id_a), Some(id_b)) => cmp_snowflake(id_b, id_a),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        });
 
         Ok(result)
     }
@@ -1537,71 +1573,22 @@ impl DiscordClient {
                 }
 
                 // Private channels with recipients
+                let mut users_by_id: HashMap<String, DiscordUser> = HashMap::new();
+                if let Some(users_arr) = data.get("users").and_then(|u| u.as_array()) {
+                    for u_val in users_arr {
+                        if let Ok(u) = serde_json::from_value::<DiscordUser>(u_val.clone()) {
+                            let _ = self.db.upsert_user(&u);
+                            users_by_id.insert(u.id.clone(), u);
+                        }
+                    }
+                }
+
                 if let Some(private_channels) =
                     data.get("private_channels").and_then(|c| c.as_array())
                 {
                     for ch_val in private_channels {
-                        let kind = ch_val.get("type").and_then(|t| t.as_i64()).unwrap_or(1) as i32;
-                        let id = match ch_val.get("id").and_then(|i| i.as_str()) {
-                            Some(id) => id.to_string(),
-                            None => continue,
-                        };
-
-                        if let Some(recipients) =
-                            ch_val.get("recipients").and_then(|r| r.as_array())
-                        {
-                            if kind == 1 {
-                                if let Some(first_rec) = recipients.first() {
-                                    if let Ok(u) =
-                                        serde_json::from_value::<DiscordUser>(first_rec.clone())
-                                    {
-                                        let dm = DmChannel {
-                                            id,
-                                            recipient: u,
-                                            kind: 1,
-                                        };
-                                        let _ = self.db.upsert_dm_channel(&dm);
-                                    }
-                                }
-                            } else if kind == 3 {
-                                let channel_name = ch_val
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty());
-
-                                let mut first_rec_user = None;
-                                if let Some(first_rec) = recipients.first() {
-                                    first_rec_user =
-                                        serde_json::from_value::<DiscordUser>(first_rec.clone())
-                                            .ok();
-                                }
-
-                                let final_rec = if let Some(name) = channel_name {
-                                    DiscordUser {
-                                        id: id.clone(),
-                                        username: name,
-                                        global_name: None,
-                                        discriminator: None,
-                                        avatar: None,
-                                    }
-                                } else {
-                                    first_rec_user.unwrap_or_else(|| DiscordUser {
-                                        id: id.clone(),
-                                        username: "Group DM".to_string(),
-                                        global_name: None,
-                                        discriminator: None,
-                                        avatar: None,
-                                    })
-                                };
-
-                                let dm = DmChannel {
-                                    id,
-                                    recipient: final_rec,
-                                    kind: 3,
-                                };
-                                let _ = self.db.upsert_dm_channel(&dm);
-                            }
+                        if let Some(dm) = parse_dm_channel_value(ch_val, Some(&users_by_id)) {
+                            let _ = self.db.upsert_dm_channel(&dm);
                         }
                     }
                 }
@@ -1641,25 +1628,8 @@ impl DiscordClient {
             }
 
             "CHANNEL_CREATE" | "CHANNEL_UPDATE" => {
-                let kind = data.get("type").and_then(|t| t.as_i64()).unwrap_or(0) as i32;
-                if kind == 1 {
-                    let id = data
-                        .get("id")
-                        .and_then(|i| i.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if let Some(recipients) = data.get("recipients").and_then(|r| r.as_array()) {
-                        if let Some(rec_val) = recipients.first() {
-                            if let Ok(u) = serde_json::from_value::<DiscordUser>(rec_val.clone()) {
-                                let dm = DmChannel {
-                                    id,
-                                    recipient: u,
-                                    kind: 1,
-                                };
-                                let _ = self.db.upsert_dm_channel(&dm);
-                            }
-                        }
-                    }
+                if let Some(dm) = parse_dm_channel_value(&data, None) {
+                    let _ = self.db.upsert_dm_channel(&dm);
                 } else if let Ok(ch) = serde_json::from_value::<DiscordChannel>(data) {
                     let _ = self.db.upsert_channel(&ch);
                 }

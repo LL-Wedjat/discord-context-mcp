@@ -1,3 +1,10 @@
+# v1.3.1 - Group DM support and tray idle CPU fix
+
+This patch adds full Group DM support across discovery, reading, history sync, export, and search, with recency-ordered DM listings, and fixes an ~8% idle CPU spin when the app is closed to the tray.
+
+- **Group DM recognition & recency ordering.** Parse Discord `type: 3` Group DMs across REST (`GET /users/@me/channels`) and Gateway events (`READY`, `CHANNEL_CREATE`, `CHANNEL_UPDATE`), including recipients and `last_message_id`. A SQLite migration adds `recipients_json` and `last_message_id` to `dm_channels` with legacy `kind` backfill. `list_dm_people` refreshes live DMs by default (with a `cacheOnly` opt-in) and returns entries sorted by recency, exposing `type: group_dm`, `name`, `members`, `channelId`, and `lastMessageId` for groups. Group DMs resolve by channel ID, group name, or members across `read_dm_with`, `sync_channel_history`, `export_cached_chat`, and `search_messages`. `send_dm` safely rejects Group DM targets while still refreshing live 1:1 DMs for discovery.
+- **Fix ~8% idle CPU spin when closed to tray.** Replaced `CancelClose` + `ViewportCommand::Visible(false)` (which left `eframe 0.31` / `winit` stuck in `ControlFlow::Poll` once Windows stopped delivering `WM_PAINT` to hidden windows) with on-demand `eframe::run_native` (`run_and_return: true`) driven by a blocking `UiCommand` channel on the main thread. No OpenGL/winit loop runs while in the tray (0% CPU), with `WM_CLOSE` posted on shutdown and RAII cleanup of `window_hwnd` / `repaint_signal`.
+
 # v1.3.0 - full-history sync, chat export, pagination/cache modes, and call rendering
 
 This release adds full channel/DM history backfill with cursor-based continuation tracking (`channel_sync_state` tracking `oldest`/`newest` cursors; pass `before`/`after` to continue), compact chat export to disk, forward pagination and offline cache reads, embed rendering in both output formats, and Discord call message capture with call status/duration rendering.
