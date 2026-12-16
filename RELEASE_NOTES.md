@@ -1,3 +1,9 @@
+# v1.3.2 - fix frozen window when closing to tray
+
+This patch fixes the Settings window freezing ("Not Responding") when clicking **Hide Window** or **X** in `v1.3.1`.
+
+- **Fix frozen window on UI close.** `winit`'s `Window::drop` posts `DESTROY_MSG_ID` to the window instead of calling `DestroyWindow` directly. Under `eframe`'s `run_and_return: true` mode, `run_native` has already exited the Win32 message loop by the time the `Window` is dropped, so that posted destroy message was never dispatched and the top-level window stayed on screen frozen while the main thread blocked in the tray. `CleanupGuard` now calls `pump_pending_win32_messages()` on the main thread right after `run_native` returns to dispatch the destroy message and cleanly destroy the window before blocking in the tray.
+
 # v1.3.1 - Group DM support and tray idle CPU fix
 
 This patch adds full Group DM support across discovery, reading, history sync, export, and search, with recency-ordered DM listings, and fixes an ~8% idle CPU spin when the app is closed to the tray.

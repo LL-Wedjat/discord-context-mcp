@@ -652,6 +652,35 @@ impl eframe::App for SettingsApp {
     }
 }
 
+/// Drain all pending Win32 messages on the current thread.
+///
+/// `winit`'s `Window::drop` posts `DESTROY_MSG_ID` to the `HWND` instead of
+/// calling `DestroyWindow` directly. Under `eframe`'s `run_and_return: true`
+/// mode, `run_native` has already exited the Win32 message loop by the time
+/// the `Window` is dropped, so that posted message would never be dispatched
+/// unless we pump it here.
+#[cfg(windows)]
+pub fn pump_pending_win32_messages() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        for _ in 0..4096 {
+            if PeekMessageW(&mut msg, 0 as HWND, 0, 0, PM_REMOVE) == 0 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pump_pending_win32_messages() {}
+
 pub fn run_ui(state: AppState) -> eframe::Result<()> {
     let app_title = format!("Discord Context MCP v{}", env!("CARGO_PKG_VERSION"));
 
@@ -669,8 +698,30 @@ pub fn run_ui(state: AppState) -> eframe::Result<()> {
     struct CleanupGuard<'a>(&'a AppState);
     impl<'a> Drop for CleanupGuard<'a> {
         fn drop(&mut self) {
+            #[cfg(windows)]
+            let hwnd = self.0.window_hwnd();
+
             self.0.set_window_hwnd(0);
             *self.0.repaint_signal.blocking_lock() = None;
+
+            // `run_native` has returned, so `winit` has already dropped the
+            // `Window` and posted `DESTROY_MSG_ID` to the HWND. The Win32 message
+            // loop is gone, so dispatch that pending message now — otherwise the
+            // top-level window stays on screen frozen ("Not Responding") while
+            // the main thread blocks in `ui_rx.blocking_recv()`.
+            pump_pending_win32_messages();
+
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+                if hwnd != 0 && unsafe { IsWindow(hwnd as HWND) } != 0 {
+                    warn!(
+                        "HWND {} is still alive after pumping Win32 messages on UI shutdown; window may be leaked",
+                        hwnd
+                    );
+                }
+            }
         }
     }
     let _cleanup = CleanupGuard(&state);
