@@ -168,3 +168,59 @@ fn close_window_by_hwnd_posts_wm_close_to_a_real_window() {
     unsafe { DestroyWindow(hwnd) };
     assert!(!close_window_by_hwnd(hwnd as isize));
 }
+
+#[cfg(windows)]
+#[test]
+fn pump_pending_win32_messages_dispatches_posted_wm_close() {
+    use discord_context_mcp::ui::pump_pending_win32_messages;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, IsWindow, PostMessageW, CW_USEDEFAULT, WM_CLOSE, WS_OVERLAPPEDWINDOW,
+    };
+
+    // The built-in STATIC class needs no registration and no extra crate feature.
+    let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            std::ptr::null(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!hwnd.is_null(), "CreateWindowExW failed");
+    assert_ne!(
+        unsafe { IsWindow(hwnd) },
+        0,
+        "window must exist before WM_CLOSE is posted"
+    );
+
+    // WM_CLOSE is queued, so the window still exists until the message is
+    // dispatched through the thread's message pump.
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) },
+        0,
+        "PostMessageW failed"
+    );
+    assert_ne!(
+        unsafe { IsWindow(hwnd) },
+        0,
+        "a posted WM_CLOSE must not destroy the window synchronously"
+    );
+
+    pump_pending_win32_messages();
+
+    // Dispatching WM_CLOSE to DefWindowProcW calls DestroyWindow.
+    assert_eq!(
+        unsafe { IsWindow(hwnd) },
+        0,
+        "pumping must dispatch WM_CLOSE so DefWindowProcW destroys the window"
+    );
+}
